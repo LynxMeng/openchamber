@@ -15,9 +15,10 @@ import { isTerminalShell } from '@/lib/terminalShell';
 import { sanitizeWorkStatusHiddenSections, sanitizeWorkStatusSectionOrder } from '@/components/chat/work-status/sections';
 import { useInputHistoryStore } from '@/stores/useInputHistoryStore';
 import { useMessageQueueStore } from '@/stores/messageQueueStore';
+import { readMcpSwitchRuntimeOnly, writeMcpSwitchRuntimeOnly } from '@/stores/useMcpSwitchModeStore';
 import { STT_PROMPT_MAX_LENGTH, readTranscriptionPrompt, setTranscriptionPrompt } from '@/stores/useTranscriptionPromptStore';
 import { useUIStore, type DocumentAttachBehavior, type FileEditorKeymap, type ImageExportTarget, type LargeTextPasteBehavior } from '@/stores/useUIStore';
-import { isSessionGoalMaxAutoTurns } from '@/lib/sessionGoalTurnLimit';
+import { isSessionGoalAuditTimeoutSeconds, isSessionGoalMaxAutoTurns } from '@/lib/sessionGoalTurnLimit';
 import { z } from 'zod';
 import {
   fromSchema,
@@ -67,6 +68,7 @@ import {
   type SkillCatalogConfig,
   type UsageModelGroups,
 } from './parsers';
+import { CHANGES_VIEW_FIELDS } from './changesViewFields';
 import { REFERENCE_PREVIEW_DISPLAY_FIELDS } from './referencePreviewDisplayFields';
 import { SESSION_COST_FIELDS } from './sessionCostFields';
 import { createSidebarFields } from './sidebarFields';
@@ -77,6 +79,7 @@ export type SettingsSurface = 'web' | 'desktop' | 'vscode' | 'mobile';
 type SettingsSiblingView = {
   readonly draftStartersCraftGoalAdded?: boolean;
   readonly draftStartersScheduleTaskAdded?: boolean;
+  readonly gitChangesViewModeExplicit?: boolean;
   readonly workStatusHiddenSectionsExplicit?: boolean;
   readonly workStatusSectionOrderExplicit?: boolean;
 };
@@ -94,6 +97,7 @@ export type SettingsFieldSpec<T> = {
   ui?: SettingsUiBinding<T>;
   perSurface?: true;
   surfaces?: readonly SettingsSurface[];
+  defaultOnRead?: true;
   adopt?: 'bootstrap-only';
   derived?: true;
   secret?: true;
@@ -306,6 +310,7 @@ export const SETTINGS_REGISTRY = {
   dictationEnabled: field({ scope: 'profile', parse: parseBoolean, ui: configField('dictationEnabled') }),
   dictationAutoSend: field({ scope: 'profile', parse: parseBoolean, ui: configField('dictationAutoSend') }),
   sttProvider: field({ scope: 'instance', parse: parseSttProvider, ui: configField('sttProvider') }),
+  sttOpencodeModel: field({ scope: 'instance', parse: parseTrimmedStringUpTo(256), ui: configField('sttOpencodeModel') }),
   sttServerUrl: field({ scope: 'instance', parse: parseTrimmedStringUpTo(2048), ui: configField('sttServerUrl') }),
   sttEndpointPath: field({ scope: 'instance', parse: fromSchema(z.string().trim().max(1024)), ui: configField('sttEndpointPath') }),
   sttKeyProvider: field({ scope: 'instance', parse: fromSchema(z.string().trim().max(256)), ui: configField('sttKeyProvider') }),
@@ -383,6 +388,7 @@ export const SETTINGS_REGISTRY = {
   wideChatLayoutEnabled: field({ scope: 'profile', perSurface: true, parse: parseBoolean }),
   showSplitAssistantMessageActions: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('showSplitAssistantMessageActions', (v) => useUIStore.getState().setShowSplitAssistantMessageActions(v)) }),
   showToolFileIcons: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('showToolFileIcons', (v) => useUIStore.getState().setShowToolFileIcons(v)) }),
+  mcpSwitchRuntimeOnly: field({ scope: 'profile', parse: parseBoolean, defaultOnRead: true, ui: { read: readMcpSwitchRuntimeOnly, write: writeMcpSwitchRuntimeOnly, autoSave: false, initial: () => false } }),
   codeBlockLineWrap: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('codeBlockLineWrap', (v) => useUIStore.getState().setCodeBlockLineWrap(v)) }),
   tableCellWrap: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('tableCellWrap', (v) => useUIStore.getState().setTableCellWrap(v)) }),
   copyMessagesAsPlainText: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('copyMessagesAsPlainText', (v) => useUIStore.getState().setCopyMessagesAsPlainText(v)) }),
@@ -401,7 +407,7 @@ export const SETTINGS_REGISTRY = {
   diffWrapLines: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('diffWrapLines', (v) => useUIStore.getState().setDiffWrapLines(v)) }),
   diffHideWhitespace: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('diffHideWhitespace', (v) => useUIStore.getState().setDiffHideWhitespace(v)) }),
   ...REFERENCE_PREVIEW_DISPLAY_FIELDS,
-  gitChangesViewMode: field({ scope: 'profile', parse: parseOneOf(['flat', 'tree']), ui: uiStore('gitChangesViewMode', (v) => useUIStore.getState().setGitChangesViewMode(v)) }),
+  ...CHANGES_VIEW_FIELDS,
   gitmojiEnabled: field({ scope: 'profile', parse: parseBoolean }),
   defaultFileViewerPreview: field({ scope: 'profile', parse: parseBoolean }),
   directoryShowHidden: field({
@@ -477,6 +483,7 @@ export const SETTINGS_REGISTRY = {
 
   fontSize: field({ scope: 'profile', perSurface: true, parse: parseFiniteNumber, ui: uiStore('fontSize', (v) => useUIStore.getState().setFontSize(v)) }),
   chatFontSize: field({ scope: 'profile', perSurface: true, parse: parseFiniteNumber, ui: uiStore('chatFontSize', (v) => useUIStore.getState().setChatFontSize(v)) }),
+  chatLineHeight: field({ scope: 'profile', perSurface: true, parse: parseFiniteNumber, ui: uiStore('chatLineHeight', (v) => useUIStore.getState().setChatLineHeight(v)) }),
   terminalFontSize: field({ scope: 'profile', perSurface: true, parse: parseFiniteNumber, ui: uiStore('terminalFontSize', (v) => useUIStore.getState().setTerminalFontSize(v)) }),
   editorFontSize: field({ scope: 'profile', perSurface: true, parse: parseFiniteNumber, ui: uiStore('editorFontSize', (v) => useUIStore.getState().setEditorFontSize(v)) }),
   uiFont: field({ scope: 'profile', parse: parseUiFont, ui: uiStore('uiFont', (v) => useUIStore.getState().setUiFont(v)) }),
@@ -503,6 +510,8 @@ export const SETTINGS_REGISTRY = {
   smallModelVariant: field({ scope: 'profile', parse: parseNonEmptyString }),
   walkthroughModelOverride: field({ scope: 'profile', parse: parseNonEmptyString }),
   walkthroughModelVariant: field({ scope: 'profile', parse: parseNonEmptyString }),
+  titleModelOverride: field({ scope: 'profile', parse: parseNonEmptyString }),
+  titleModelVariant: field({ scope: 'profile', parse: parseNonEmptyString }),
   fallbackModel: field({ scope: 'profile', parse: parseNonEmptyString }),
   fallbackVariant: field({ scope: 'profile', parse: parseNonEmptyString }),
   accountSwitchProviders: field({ scope: 'profile', parse: parseStringSet }),
@@ -520,8 +529,8 @@ export const SETTINGS_REGISTRY = {
   lastUsedEfforts: field({ scope: 'profile', parse: parseLastUsedEfforts, ui: uiStore('lastUsedEfforts', setUi('lastUsedEfforts'), { autoSave: false }) }),
   providerOrder: field({ scope: 'profile', parse: parseStringSet, ui: uiStore('providerOrder', (v) => useUIStore.getState().setProviderOrder(v)) }),
 
-  sessionRecapEnabled: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('sessionRecapEnabled', (v) => useUIStore.getState().setSessionRecapEnabled(v)) }),
-  sessionSuggestionEnabled: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('sessionSuggestionEnabled', (v) => useUIStore.getState().setSessionSuggestionEnabled(v)) }),
+  sessionRecapEnabled: field({ scope: 'profile', surfaces: ['web', 'desktop', 'mobile'], parse: parseBoolean, ui: uiStore('sessionRecapEnabled', (v) => useUIStore.getState().setSessionRecapEnabled(v)) }),
+  sessionSuggestionEnabled: field({ scope: 'profile', surfaces: ['web', 'desktop', 'mobile'], parse: parseBoolean, ui: uiStore('sessionSuggestionEnabled', (v) => useUIStore.getState().setSessionSuggestionEnabled(v)) }),
   sessionWorkEnabled: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('sessionWorkEnabled', (v) => useUIStore.getState().setSessionWorkEnabled(v)) }),
   sessionDoneHintEnabled: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('sessionDoneHintEnabled', (v) => useUIStore.getState().setSessionDoneHintEnabled(v)) }),
   sessionWorkAutoDoneDays: field({ scope: 'profile', parse: fromSchema(z.number().int().min(0).max(365)), ui: uiStore('sessionWorkAutoDoneDays', (v) => useUIStore.getState().setSessionWorkAutoDoneDays(v)) }),
@@ -539,6 +548,8 @@ export const SETTINGS_REGISTRY = {
     parse: fromSchema(z.number().refine(isSessionGoalMaxAutoTurns)),
     ui: uiStore('sessionGoalMaxAutoTurns', (v) => useUIStore.getState().setSessionGoalMaxAutoTurns(v)),
   }),
+  sessionGoalAuditTimeout: field({ scope: 'profile', surfaces: ['web', 'desktop', 'mobile'], defaultOnRead: true, parse: parseOneOf(['default', 'custom']), ui: uiStore('sessionGoalAuditTimeout', (v) => useUIStore.getState().setSessionGoalAuditTimeout(v)) }),
+  sessionGoalAuditTimeoutSeconds: field({ scope: 'profile', surfaces: ['web', 'desktop', 'mobile'], defaultOnRead: true, parse: fromSchema(z.number().refine(isSessionGoalAuditTimeoutSeconds)), ui: uiStore('sessionGoalAuditTimeoutSeconds', (v) => useUIStore.getState().setSessionGoalAuditTimeoutSeconds(v)) }),
   sessionGoalDefaultBudgetEnabled: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('sessionGoalDefaultBudgetEnabled', (v) => useUIStore.getState().setSessionGoalDefaultBudgetEnabled(v)) }),
   sessionGoalDefaultBudget: field({ scope: 'profile', parse: parsePositiveInteger, ui: uiStore('sessionGoalDefaultBudget', (v) => useUIStore.getState().setSessionGoalDefaultBudget(v)) }),
   ...SESSION_COST_FIELDS,
@@ -557,6 +568,7 @@ export const SETTINGS_REGISTRY = {
   notifyOnWorkDone: field({ scope: 'profile', surfaces: ['web', 'desktop', 'mobile'], parse: parseBoolean, ui: uiStore('notifyOnWorkDone', (v) => useUIStore.getState().setNotifyOnWorkDone(v)) }),
   notifyOnWaitingOnYou: field({ scope: 'profile', surfaces: ['web', 'desktop', 'mobile'], parse: parseBoolean, ui: uiStore('notifyOnWaitingOnYou', (v) => useUIStore.getState().setNotifyOnWaitingOnYou(v)) }),
   notifyOnError: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('notifyOnError', (v) => useUIStore.getState().setNotifyOnError(v)) }),
+  notifyOnSubagentErrors: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('notifyOnSubagentErrors', (v) => useUIStore.getState().setNotifyOnSubagentErrors(v)) }),
   notifyOnQuestion: field({ scope: 'profile', parse: parseBoolean, ui: uiStore('notifyOnQuestion', (v) => useUIStore.getState().setNotifyOnQuestion(v)) }),
   notificationTemplates: field<NotificationTemplates>({
     scope: 'profile',
@@ -664,6 +676,7 @@ export const DESKTOP_SHELL_KEYS = [
   'desktopLocalPort',
   'desktopSshInstances',
   'desktopWindowState',
+  'desktopWindowTransparency',
 ] as const;
 
 const isSettingsKey = (key: string): key is SettingsKey => Object.prototype.hasOwnProperty.call(SETTINGS_REGISTRY, key);
@@ -702,11 +715,12 @@ const isSameValue = (left: SettingsValue, right: SettingsValue): boolean => {
   return JSON.stringify(left) === JSON.stringify(right);
 };
 
-export const applySettingsToStores = (snapshot: DesktopSettings): void => {
+export const applySettingsToStores = (snapshot: DesktopSettings, source?: 'read'): void => {
   for (const key of SETTINGS_KEYS) {
     const spec = specOf(key);
     if (!spec.ui) continue;
-    const value = snapshot[key] === undefined && spec.scope === 'instance' ? spec.ui.initial?.() : snapshot[key];
+    const useInitial = spec.scope === 'instance' || (source === 'read' && spec.defaultOnRead);
+    const value = snapshot[key] === undefined && useInitial ? spec.ui.initial?.() : snapshot[key];
     if (value === undefined) continue;
     if (isSameValue(spec.ui.read(), value)) continue;
     spec.ui.write(value, snapshot);

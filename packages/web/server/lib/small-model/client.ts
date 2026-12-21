@@ -4,7 +4,11 @@ import { OpenCode } from '@opencode/client';
 import type { ModelInfo, OpenCodeClient } from '@opencode/client';
 import type { SmallModelClient } from './contracts.js';
 import { asNonEmptyString } from '../shared/guards.js';
+import { parseModelSelection } from '../opencode/config-v2.js';
+import { MANAGED_CONFIG_FILE_NAME } from '../opencode/instance-dir.js';
+import { readTitleModel } from './title-model.js';
 import { readLocationCatalog, waitForLocationPlugins } from '../opencode/location-plugins.js';
+import { fetchWithRequestTimeout } from '../shared/request-timeout.js';
 
 export interface OpenCodeRuntimeProviders {
   buildOpenCodeUrl: (requestPath: string, query: string) => string;
@@ -54,7 +58,10 @@ export function resetOpenCodeRuntimeProviders() {
 
 const stripTrailingSlash = (value: string) => value.replace(/\/+$/, '');
 
-export function getSmallModelClient(directory?: string | null): SmallModelClient | null {
+export function getSmallModelClient(directory?: string | null, request?: {
+  signal: AbortSignal | undefined;
+  timeoutMs: number | undefined;
+}): SmallModelClient | null {
   if (!connection) return null;
   let baseUrl;
   try {
@@ -72,7 +79,15 @@ export function getSmallModelClient(directory?: string | null): SmallModelClient
       const scope = requested || await getDefaultDirectory?.() || null;
       const scopedHeaders = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
       if (scope) scopedHeaders.set('x-opencode-directory', encodeURIComponent(scope));
-      const response = await globalThis.fetch(input, { ...init, headers: scopedHeaders });
+      const signal = request?.signal && init?.signal
+        ? AbortSignal.any([request.signal, init.signal])
+        : request?.signal ?? init?.signal;
+      signal?.throwIfAborted();
+      const { body, ...rest } = init ?? {};
+      const fetchOptions: RequestInit = { ...rest, headers: scopedHeaders };
+      if (body !== undefined) fetchOptions.body = body;
+      if (signal) fetchOptions.signal = signal;
+      const response = await fetchWithRequestTimeout(globalThis.fetch, input, fetchOptions, request?.timeoutMs);
       if (response.status === 403) {
         const body: unknown = await response.clone().json().catch(() => null);
         const directory = asNonEmptyString(isTrustResponse(body) ? body.directory : undefined);
@@ -144,10 +159,22 @@ export async function getDefaultModelInfo(client: OpenCodeClient) {
   }
 }
 
+const readUserTitleModelRef = async (client: OpenCodeClient): Promise<SmallModelRef | null> => {
+  const entries = await client.config.get();
+  for (const entry of entries.toReversed()) {
+    if (entry.type !== 'document' || (entry.path && path.basename(entry.path) === MANAGED_CONFIG_FILE_NAME)) continue;
+    const ref = parseModelSelection(entry.info.agents?.title?.model);
+    if (ref) return ref;
+  }
+  return null;
+};
+
 export async function getConfiguredSmallModelRef(client: OpenCodeClient) {
   try {
     const { model } = (await client.agent.get({ agentID: 'title' })).data;
     if (!model) return null;
+    const picked = readTitleModel();
+    if (picked?.providerID === model.providerID && picked.modelID === model.id) return await readUserTitleModelRef(client);
     const ref: SmallModelRef = { providerID: model.providerID, modelID: model.id };
     const variant = asNonEmptyString(model.variant);
     if (variant) ref.variant = variant;
